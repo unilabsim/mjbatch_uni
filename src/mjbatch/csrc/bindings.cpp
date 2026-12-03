@@ -133,7 +133,13 @@ write, and updates no bound field.)")
            "values (including contact forces) are not available at this split point and may "
            "be stale. Writes to ctrl and bound input fields occur between step1 and step2, "
            "so they affect the current substep. If the callback raises, state remains at "
-           "the last completed substep; intermediate mjData is recovered on the next call.")
+           "the last completed substep; intermediate mjData is recovered on the next call.\n"
+           "With servos declared (add_floating_root_servo), each substep starts with their "
+           "wrench added to xfrc_applied, from the state at that moment, and ends with it "
+           "taken out again. Without a callback that is one dispatch for all nstep substeps, "
+           "on any integrator, and a simulation that raises keeps the state it had before "
+           "the call, as with any other step. With a callback the servos run where the "
+           "callback's substep is stepped, after the callback, from the state it left.")
       .def("forward", &Batch::forward, "ids"_a.noconvert() = nb::none())
       .def("refresh_sensor_range", &Batch::refresh_sensor_range, "ids"_a.noconvert() = nb::none(),
            "sensor_range"_a,
@@ -172,6 +178,16 @@ write, and updates no bound field.)")
            "do. mj_setConst takes the bound of a mesh or SDF geom from its mesh, as compiled: "
            "where geom_rbound is expanded, the call keeps the caller's value for those geoms and "
            "computes from it.")
+      .def("add_floating_root_servo", &Batch::add_floating_root_servo, "body"_a, "qpos"_a, "qvel"_a,
+           nb::kw_only(), "max_force"_a = nb::none(), "max_torque"_a = nb::none(),
+           nb::rv_policy::reference_internal,
+           "Declare a pose servo on one floating root and return it; see FloatingRootServo. "
+           "body is the body whose xfrc_applied row takes the wrench. qpos are the 7 entries "
+           "of the root pose in qpos, position then wxyz quaternion, and qvel its 6 entries "
+           "in qvel, linear then angular velocity: of one free joint, or of the joints a root "
+           "is made of, whose last provides the orientation. max_force and max_torque bound "
+           "the Euclidean norms of force and torque; None leaves them unbounded. The target "
+           "starts at each simulation's current pose, the gains at zero.")
       .def("rays", &Batch::rays, "pnt"_a.noconvert(), "vec"_a.noconvert(), "dist"_a.noconvert(),
            "geomid"_a.noconvert() = nb::none(), "normal"_a.noconvert() = nb::none(),
            "geomgroup"_a.noconvert() = nb::none(), "flg_static"_a = true,
@@ -189,4 +205,48 @@ write, and updates no bound field.)")
            "jacp and jacr are caller-allocated (num_sims, 3, nv) arrays filled in place with "
            "the translational and rotational Jacobians; either may be None. ids restricts "
            "which rows are computed.");
+
+  nb::class_<Servo>(m, "FloatingRootServo",
+                    R"(A pose servo on one floating root, run by the batch's workers.
+
+Before every substep of step(), each selected simulation's wrench is computed from
+its state at that moment and added to the xfrc_applied row of body: force, in the
+world frame at the root origin, and torque, in the root frame. The wrench is not
+saved with the state: xfrc_applied keeps what the caller wrote, and the servo is
+evaluated again at the next substep, so nstep substeps follow the state as it
+evolves, in one dispatch and without a Python callback.
+
+target (num_sims, 7) is the pose held: position and wxyz quaternion, used as
+written. gains (num_sims, 4) are kp_t, kd_t, kp_r and kd_r, all zero until written.
+force = kp_t * (target position - position) - kd_t * linear velocity, and torque =
+kp_r * orientation error - kd_r * angular velocity, the error being the axis-angle
+vector of conj(quaternion) * target quaternion taken the short way round: at
+exactly 180 degrees, by its first component that is not zero. Velocity is read
+from qvel as MuJoCo stores it for the root, linear in the world frame and angular
+in the root frame. force and torque are clipped to the Euclidean norms max_force
+and max_torque when given. force and torque (num_sims, 3) are the last substep's,
+after clipping, for the simulations the call selected.
+
+The wrench adds to whatever the caller wrote to the body's xfrc_applied, and to
+qfrc_applied. MuJoCo applies xfrc_applied at the body's COM, so the torque is
+moved from the root origin to it with the body's body_ipos, per simulation where
+that is expanded. The arrays are read while stepping; a write between calls
+applies from the next substep. forward and reset do not run the servos.)")
+      .def_prop_ro(
+          "body", [](const Servo& s) { return s.body; },
+          "The body whose xfrc_applied row takes the wrench.")
+      .def_prop_ro("max_force", [](const Servo& s) { return s.max_force; })
+      .def_prop_ro("max_torque", [](const Servo& s) { return s.max_torque; })
+      .def_prop_ro(
+          "target", [](Servo& s) { return s.batch->servo_view(s.target, 7); },
+          nb::rv_policy::automatic)
+      .def_prop_ro(
+          "gains", [](Servo& s) { return s.batch->servo_view(s.gains, 4); },
+          nb::rv_policy::automatic)
+      .def_prop_ro(
+          "force", [](Servo& s) { return s.batch->servo_view(s.force, 3); },
+          nb::rv_policy::automatic)
+      .def_prop_ro(
+          "torque", [](Servo& s) { return s.batch->servo_view(s.torque, 3); },
+          nb::rv_policy::automatic);
 }

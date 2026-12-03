@@ -14,6 +14,7 @@ Features include:
 * Explicit topology-affine groups, with `ModelAffineBatch` routing global ids to incompatible layouts.
 * Batched queries beyond stepping: ray casting with `rays`, body-point Jacobians with `jac`, and heightfield sampling with `sample_hfield` (world/yaw grid alignment); query ops return caller-allocated results without refreshing the bound views.
 * Per-substep control from Python with `step(..., callback=...)`.
+* Native floating-root servos with `floating_root_servo()`: a PD pose servo that the workers evaluate before every substep, with no Python callback.
 * Opt-in split substeps with fresh position/velocity sensor views for body wrench control.
 * Optional per-worker CPU pinning on Linux, with `cpu_ids` binding pool worker `i` to `cpu_ids[i]`.
 
@@ -56,6 +57,25 @@ batch.step(callback=control, substep_sensor_copyout=(sensor_start, sensor_stop))
 Acceleration-stage sensors and contact forces are not available before `mj_step2` and may
 be stale in that view. The default callback path and all outputs are unchanged unless the
 optional range is passed.
+
+A pose servo on a floating root needs no callback. `floating_root_servo()` declares one, and
+the workers evaluate it before every substep of `step()`, in one dispatch for all of `nstep`:
+
+```python
+servo = batch.floating_root_servo("box_free")   # a free joint; or body=, qpos=, qvel= for a
+                                                # root made of other joints
+servo.gains[:] = [kp_t, kd_t, kp_r, kd_r]       # per simulation, zero until written
+servo.target[:] = poses                         # position and wxyz quaternion, per simulation
+batch.step(nstep=4)                             # the wrench follows the state at every substep
+servo.force, servo.torque                       # the last substep's, for readback
+```
+
+Force is `kp_t * (target position - position) - kd_t * linear velocity`; torque is
+`kp_r * orientation error - kd_r * angular velocity`, with the error taken the short way round
+to the target quaternion. `max_force` and `max_torque` bound their Euclidean norms. The wrench
+adds to what the caller wrote to the body's `xfrc_applied`, and to `qfrc_applied`; it is not
+saved with the state, so `xfrc_applied` keeps the caller's values. With a callback, or
+`substep_sensor_copyout`, the servos run after the callback, from the state it left.
 
 After a normal `step()` with `forward=False`, selected position- and velocity-stage sensor
 columns can be refreshed from the final integration state without a full `mj_forward`:
@@ -129,12 +149,16 @@ uv run python benchmarks/topology_groups.py --num-sims 512 --threads 4
 uv run python benchmarks/scaling.py examples/assets/cartpole.xml --compare-rollout
 uv run python benchmarks/set_const.py --check
 uv run python benchmarks/reset.py --num-sims 4096 16384 --check
+uv run python benchmarks/floating_root_servo.py --check
 ```
 
 `set_const.py` is the reset path: it writes model fields on 1, 64, 1024 and every simulation and
 reports what each `set_const(ids)` costs in time, page faults and peak RSS, with and without a
 scene XML. `--check` fails the run if a steady-state call faults a page. `reset.py` does the same
-for `reset(ids)` at several batch sizes, with and without the forward.
+for `reset(ids)` at several batch sizes, with and without the forward. `floating_root_servo.py`
+steps the free-box scene of unisim issue #587 with no servo, with the NumPy servo through a
+per-substep callback, and with the native servo, and reports the cost of one call for each;
+`--check` fails it if the two servo paths end in different states.
 
 `--compare-rollout` measures identical precomputed controls through the Python-callback path and
 upstream `rollout`. Rollout can replace a callback only when all controls are known in advance; it

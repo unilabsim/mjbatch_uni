@@ -97,6 +97,7 @@ class Batch:
         nstep mj_step calls per simulation, on one worker. ids: sorted unique ints or a bool mask. history: an optional caller-allocated (sims, nstep, nstate) array filled with each selected simulation's state after every substep, in bind("state") order; the rows of a simulation that raises are undefined.
         callback: fn(k, state, ctrl) invoked on the calling thread before substep k. k=0 gets the state from before the call; a later k gets the state after substep k-1. The views are live (num_sims, ...) batch rows built once per call: writes to ctrl apply to the substep that follows, writes to state at the next substep, like a state write between calls. Substeps are dispatched one at a time, so bound fields other than state stay stale until the call ends. Batch calls from inside the callback raise; an exception stops the simulations at the last completed substep, recoverably.
         substep_sensor_copyout=(start, stop) opts into an Euler-only mj_step1/mj_step2 split. Before each callback, mj_step1 runs and the half-open sensordata column range is copied into a fourth live callback argument, sensor. Position- and velocity-stage sensors in that range are current with state; acceleration-stage values (including contact forces) are not available at this split point and may be stale. Writes to ctrl and bound input fields occur between step1 and step2, so they affect the current substep. If the callback raises, state remains at the last completed substep; intermediate mjData is recovered on the next call.
+        With servos declared (add_floating_root_servo), each substep starts with their wrench added to xfrc_applied, from the state at that moment, and ends with it taken out again. Without a callback that is one dispatch for all nstep substeps, on any integrator, and a simulation that raises keeps the state it had before the call, as with any other step. With a callback the servos run where the callback's substep is stepped, after the callback, from the state it left.
         """
 
     def forward(self, ids: Annotated[NDArray, dict(shape=(None,), order='C')] | None = None) -> None: ...
@@ -126,6 +127,11 @@ class Batch:
         mj_setConst per selected simulation, from its expanded fields; without ids, for all. Only the groups of constants that read an expanded field run, so an expanded field no constant depends on, such as geom_friction, leaves a call with almost nothing to do. mj_setConst takes the bound of a mesh or SDF geom from its mesh, as compiled: where geom_rbound is expanded, the call keeps the caller's value for those geoms and computes from it.
         """
 
+    def add_floating_root_servo(self, body: int, qpos: Sequence[int], qvel: Sequence[int], *, max_force: float | None = None, max_torque: float | None = None) -> FloatingRootServo:
+        """
+        Declare a pose servo on one floating root and return it; see FloatingRootServo. body is the body whose xfrc_applied row takes the wrench. qpos are the 7 entries of the root pose in qpos, position then wxyz quaternion, and qvel its 6 entries in qvel, linear then angular velocity: of one free joint, or of the joints a root is made of, whose last provides the orientation. max_force and max_torque bound the Euclidean norms of force and torque; None leaves them unbounded. The target starts at each simulation's current pose, the gains at zero.
+        """
+
     def rays(self, pnt: NDArray, vec: NDArray, dist: NDArray, geomid: NDArray | None = None, normal: NDArray | None = None, geomgroup: Annotated[NDArray[numpy.uint8], dict(shape=(6), order='C', writable=False)] | None = None, flg_static: bool = True, bodyexclude: Annotated[NDArray[numpy.int32], dict(shape=(None,), order='C', writable=False)] | None = None, ids: Annotated[NDArray, dict(shape=(None,), order='C')] | None = None) -> None:
         """
         mj_ray for every ray of every simulation. pnt and vec are (num_sims, nray, 3) origins and directions in the world frame, float32 or the native dtype. dist (num_sims, nray), and the optional geomid (int32) and normal (num_sims, nray, 3), are caller-allocated and filled in place: dist is -1 and normal zero where a ray hits nothing. geomgroup is mj_ray's six-entry uint8 mask, bodyexclude one int32 body id per ray (-1 for none), and ids restricts which rows are computed.
@@ -135,3 +141,37 @@ class Batch:
         """
         mj_jac for one point per simulation. point is (num_sims, 3) in the world frame, float32 or the native dtype, and body (num_sims,) int32 is the body it moves with. jacp and jacr are caller-allocated (num_sims, 3, nv) arrays filled in place with the translational and rotational Jacobians; either may be None. ids restricts which rows are computed.
         """
+
+
+class FloatingRootServo:
+    """
+    A pose servo on one floating root, run by the batch's workers.
+
+    Before every substep of step(), each selected simulation's wrench is computed from its state at that moment and added to the xfrc_applied row of body: force, in the world frame at the root origin, and torque, in the root frame. The wrench is not saved with the state: xfrc_applied keeps what the caller wrote, and the servo is evaluated again at the next substep, so nstep substeps follow the state as it evolves, in one dispatch and without a Python callback.
+
+    target (num_sims, 7) is the pose held: position and wxyz quaternion, used as written. gains (num_sims, 4) are kp_t, kd_t, kp_r and kd_r, all zero until written. force = kp_t * (target position - position) - kd_t * linear velocity, and torque = kp_r * orientation error - kd_r * angular velocity, the error being the axis-angle vector of conj(quaternion) * target quaternion taken the short way round: at exactly 180 degrees, by its first component that is not zero. Velocity is read from qvel as MuJoCo stores it for the root, linear in the world frame and angular in the root frame. force and torque are clipped to the Euclidean norms max_force and max_torque when given. force and torque (num_sims, 3) are the last substep's, after clipping, for the simulations the call selected.
+
+    The wrench adds to whatever the caller wrote to the body's xfrc_applied, and to qfrc_applied. MuJoCo applies xfrc_applied at the body's COM, so the torque is moved from the root origin to it with the body's body_ipos, per simulation where that is expanded. The arrays are read while stepping; a write between calls applies from the next substep. forward and reset do not run the servos.
+    """
+
+    @property
+    def body(self) -> int:
+        """The body whose xfrc_applied row takes the wrench."""
+
+    @property
+    def max_force(self) -> float: ...
+
+    @property
+    def max_torque(self) -> float: ...
+
+    @property
+    def target(self) -> NDArray: ...
+
+    @property
+    def gains(self) -> NDArray: ...
+
+    @property
+    def force(self) -> NDArray: ...
+
+    @property
+    def torque(self) -> NDArray: ...
