@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Batch: N MuJoCo simulations on the upstream mjb_* executor, with fork-specific
-// dtype adapters, Python callbacks, CPU pinning and query operations.
+// dtype adapters, Python callbacks, floating-root servos, CPU pinning and query
+// operations.
 #pragma once
 
 #include <mujoco/mjbatch.h>
@@ -13,11 +14,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -298,6 +301,21 @@ inline void SampleHfield(const mjModel* m, const mjData* d, const QueryCtx& ctx)
 class Batch;
 inline thread_local const Batch* tls_callback = nullptr;
 
+// A pose servo on one floating root: a PD law in the root frame that the workers
+// evaluate before each substep, where a caller would otherwise need a callback.
+struct Servo {
+  Batch* batch;      // whose, and whose Python object its views keep alive
+  int body;          // the body whose xfrc_applied row takes the wrench
+  int qpos[7];       // root position (3) and quaternion wxyz (4) in qpos
+  int qvel[6];       // root linear velocity (3) and angular velocity (3) in qvel
+  mjtNum max_force;  // Euclidean norm limits, infinite for none
+  mjtNum max_torque;
+  std::vector<mjtNum> target;  // (num_sims, 7)
+  std::vector<mjtNum> gains;   // (num_sims, 4): kp_t, kd_t, kp_r, kd_r
+  std::vector<mjtNum> force;   // (num_sims, 3): world force at the root origin
+  std::vector<mjtNum> torque;  // (num_sims, 3): root-frame torque
+};
+
 // A worker's own copies of the mjModel arrays mj_setConst writes, and a model pointing at them.
 struct SetConstScratch {
   const void* owner = nullptr;  // the Batch the buffer was sized for
@@ -450,6 +468,13 @@ class Batch {
   int num_threads() const { return num_threads_; }
   int nstate() const { return nstate_; }
 
+  // a live (num_sims, width) view of one of a servo's arrays, which keeps the batch alive
+  nb::ndarray<nb::numpy> servo_view(const std::vector<mjtNum>& values, size_t width) {
+    size_t shape[2] = {static_cast<size_t>(num_sims_), width};
+    return nb::ndarray<nb::numpy>(const_cast<mjtNum*>(values.data()), 2, shape, nb::find(this),
+                                  nullptr, nb::dtype<mjtNum>());
+  }
+
   nb::ndarray<nb::numpy> bind(const std::string& name, std::optional<nb::object> dtype) {
     ReentryGuard();
     std::lock_guard<std::mutex> lock(mu_);
@@ -466,6 +491,56 @@ class Batch {
     std::lock_guard<std::mutex> lock(mu_);
     const FieldInfo& f = Field(model_fields_, name);
     return View(Expand(f, ParseDtype(f, dtype)));
+  }
+
+  Servo* add_floating_root_servo(int body, const std::vector<int>& qpos,
+                                 const std::vector<int>& qvel, std::optional<mjtNum> max_force,
+                                 std::optional<mjtNum> max_torque) {
+    ReentryGuard();
+    std::lock_guard<std::mutex> lock(mu_);
+    if (body < 1 || body >= template_->nbody) {
+      throw nb::value_error("body must be a body other than the world");
+    }
+    auto check = [&](const std::vector<int>& indices, int count, int size,
+                     const std::string& name) {
+      if (indices.size() != static_cast<size_t>(count)) {
+        throw nb::value_error((name + " must have " + std::to_string(count) + " entries").c_str());
+      }
+      for (int k : indices) {
+        if (k < 0 || k >= size) {
+          throw nb::value_error(
+              (name + " entries must be in [0, " + std::to_string(size) + ")").c_str());
+        }
+      }
+    };
+    check(qpos, 7, template_->nq, "qpos");
+    check(qvel, 6, template_->nv, "qvel");
+    for (mjtNum limit : {max_force.value_or(HUGE_VAL), max_torque.value_or(HUGE_VAL)}) {
+      if (std::isnan(limit) || limit <= 0) {
+        throw nb::value_error("limits must be positive, or omitted for none");
+      }
+    }
+    auto servo = std::make_unique<Servo>();
+    servo->batch = this;
+    servo->body = body;
+    std::copy(qpos.begin(), qpos.end(), servo->qpos);
+    std::copy(qvel.begin(), qvel.end(), servo->qvel);
+    servo->max_force = max_force.value_or(HUGE_VAL);
+    servo->max_torque = max_torque.value_or(HUGE_VAL);
+    servo->target.assign(static_cast<size_t>(num_sims_) * 7, 0);
+    servo->gains.assign(static_cast<size_t>(num_sims_) * 4, 0);
+    servo->force.assign(static_cast<size_t>(num_sims_) * 3, 0);
+    servo->torque.assign(static_cast<size_t>(num_sims_) * 3, 0);
+    // the target starts at each simulation's current pose
+    int qpos_at = mj_stateSize(template_, mjSTATE_INTEGRATION & (mjSTATE_QPOS - 1));
+    for (int i = 0; i < num_sims_; ++i) {
+      for (int k = 0; k < 7; ++k) servo->target[7 * i + k] = State(i)[qpos_at + qpos[k]];
+    }
+    Servo* out = servo.get();
+    servos_.push_back(std::move(servo));
+    servo_width_ = 6 * servos_.size() + 3;
+    servo_kept_.assign(static_cast<size_t>(num_sims_) * servo_width_, 0);
+    return out;
   }
 
   void step(std::optional<Ids> ids, int nstep, std::optional<nb::ndarray<>> history,
@@ -493,6 +568,8 @@ class Batch {
     }
     if (callback) {
       RunCallback(std::move(sel), nstep, hist, *callback, sensor_start, sensor_stop - sensor_start);
+    } else if (!servos_.empty()) {
+      RunServos(std::move(sel), nstep, hist);
     } else if (hist) {
       RunHistory(std::move(sel), nstep, hist);
     } else {
@@ -767,7 +844,7 @@ class Batch {
 
  private:
   using QueryFn = std::function<void(const mjModel*, mjData*, int)>;
-  enum class ApplyOp { Substep1, Substep2, RefreshSensor, Hfield, Query };
+  enum class ApplyOp { Substep1, Substep2, RefreshSensor, Hfield, Query, ServoRun, ServoStep };
 
   // an mjModel array mj_setConst writes, which can differ from the template's
   struct OutField {
@@ -792,6 +869,10 @@ class Batch {
     int sensor_start = 0;
     int sensor_width = 0;
     const QueryFn* fn = nullptr;
+    int nstep = 0;              // ServoRun: the substeps each simulation runs in the call
+    mjtNum* hist = nullptr;     // ServoRun: its history rows
+    const int* rows = nullptr;  // ServoRun: the selection row of each simulation
+    bool forward = false;       // ServoRun, ServoStep: mj_forward after the last substep
   };
 
   static bool SetConstOutput(std::string_view name) {
@@ -1247,10 +1328,36 @@ class Batch {
         self->CopySensorRange(*ctx.sensor, d, i, ctx.sensor_start, ctx.sensor_width);
         return;
       case ApplyOp::Substep2:
+        if (!self->servos_.empty()) self->AddServos(m, d, i);
         mj_step1(m, d);
         mj_step2(m, d);
+        if (!self->servos_.empty()) self->RemoveServos(m, d, i);
         self->CopyOutputs(d, i);
         return;
+      case ApplyOp::ServoStep:
+        self->AddServos(m, d, i);
+        mj_step(m, d);
+        self->RemoveServos(m, d, i);
+        if (ctx.forward) mj_forward(m, d);
+        self->CopyOutputs(d, i);
+        return;
+      case ApplyOp::ServoRun: {
+        // every substep of the call on the simulation's worker, with its servos: what
+        // the callback path dispatches one substep at a time, here in one dispatch
+        for (int k = 0; k < ctx.nstep; ++k) {
+          self->AddServos(m, d, i);
+          mj_step(m, d);
+          self->RemoveServos(m, d, i);
+          if (ctx.hist) {
+            mj_getState(
+                m, d, ctx.hist + (static_cast<size_t>(ctx.rows[i]) * ctx.nstep + k) * self->nstate_,
+                mjSTATE_INTEGRATION);
+          }
+        }
+        if (ctx.forward) mj_forward(m, d);
+        self->CopyOutputs(d, i);
+        return;
+      }
       case ApplyOp::RefreshSensor:
         mj_kinematics(m, d);
         mj_comPos(m, d);
@@ -1278,6 +1385,143 @@ class Batch {
   int ApplyLocked(const std::vector<int>& ids, ApplyCtx& ctx, bool save = false) {
     ctx.self = this;
     return mjb_apply(batch_, ids.data(), static_cast<int>(ids.size()), ApplyFunc, &ctx, save);
+  }
+
+  mjtNum* ServoKept(int i) { return servo_kept_.data() + static_cast<size_t>(i) * servo_width_; }
+
+  // A vector by a unit quaternion, in the form of the NumPy servo this replaces.
+  static void Rotate(mjtNum w, mjtNum x, mjtNum y, mjtNum z, const mjtNum* v, mjtNum* out) {
+    mjtNum tx = 2 * (y * v[2] - z * v[1]);
+    mjtNum ty = 2 * (z * v[0] - x * v[2]);
+    mjtNum tz = 2 * (x * v[1] - y * v[0]);
+    out[0] = v[0] + w * tx + y * tz - z * ty;
+    out[1] = v[1] + w * ty + z * tx - x * tz;
+    out[2] = v[2] + w * tz + x * ty - y * tx;
+  }
+
+  // Scaled down to a Euclidean norm limit, keeping its direction.
+  static void ClipNorm(mjtNum* v, mjtNum limit) {
+    if (std::isinf(limit)) return;
+    mjtNum norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    mjtNum scale = std::min(1.0, limit / std::max(norm, std::numeric_limits<mjtNum>::min()));
+    for (int c = 0; c < 3; ++c) v[c] *= scale;
+  }
+
+  // One servo's wrench on one simulation, from its state: force and torque in the
+  // root frame from the pose and velocity errors, each clipped to its norm, and
+  // the torque moved from the root origin to the COM that xfrc_applied acts at.
+  static void EvaluateServo(Servo& s, const mjModel* m, const mjData* d, int i, mjtNum* force,
+                            mjtNum* torque) {
+    mjtNum w = d->qpos[s.qpos[3]], x = d->qpos[s.qpos[4]];
+    mjtNum y = d->qpos[s.qpos[5]], z = d->qpos[s.qpos[6]];
+    mjtNum norm = std::sqrt(w * w + x * x + y * y + z * z);
+    w /= norm;
+    x /= norm;
+    y /= norm;
+    z /= norm;
+    const mjtNum* target = s.target.data() + 7 * i;
+    const mjtNum* gains = s.gains.data() + 4 * i;
+    for (int c = 0; c < 3; ++c) {
+      force[c] = gains[0] * (target[c] - d->qpos[s.qpos[c]]) - gains[1] * d->qvel[s.qvel[c]];
+    }
+    // the target orientation in the root frame, conj(q) * target, the short way round:
+    // by its scalar part or, where that is exactly zero, by its first entry that is not
+    mjtNum tw = target[3], tx = target[4], ty = target[5], tz = target[6];
+    mjtNum rw = w * tw + x * tx + y * ty + z * tz;
+    mjtNum rx = w * tx - x * tw - y * tz + z * ty;
+    mjtNum ry = w * ty + x * tz - y * tw - z * tx;
+    mjtNum rz = w * tz - x * ty + y * tx - z * tw;
+    bool flip = rw < 0, antipodal = rw == 0;
+    for (mjtNum c : {rx, ry, rz}) {
+      bool nonzero = c != 0;
+      flip = flip || (antipodal && nonzero && c < 0);
+      antipodal = antipodal && !nonzero;
+    }
+    if (flip) {
+      rw = -rw;
+      rx = -rx;
+      ry = -ry;
+      rz = -rz;
+    }
+    // as its axis-angle vector, a Taylor expansion standing in near zero rotation
+    mjtNum half = std::atan2(std::sqrt(rx * rx + ry * ry + rz * rz), rw);
+    mjtNum angle = 2 * half;
+    mjtNum ratio = std::abs(angle) < 1e-6 ? 0.5 - angle * angle / 48.0 : std::sin(half) / angle;
+    mjtNum error[3] = {rx / ratio, ry / ratio, rz / ratio};
+    for (int c = 0; c < 3; ++c) {
+      torque[c] = gains[2] * error[c] - gains[3] * d->qvel[s.qvel[3 + c]];
+    }
+    ClipNorm(force, s.max_force);
+    ClipNorm(torque, s.max_torque);
+    std::memcpy(s.force.data() + 3 * i, force, 3 * sizeof(mjtNum));
+    std::memcpy(s.torque.data() + 3 * i, torque, 3 * sizeof(mjtNum));
+    mjtNum world[3], offset[3];
+    Rotate(w, x, y, z, torque, world);
+    Rotate(w, x, y, z, m->body_ipos + 3 * s.body, offset);
+    // the torque about the origin, with (origin - COM) x force, is one about the COM
+    torque[0] = world[0] + (offset[2] * force[1] - offset[1] * force[2]);
+    torque[1] = world[1] + (offset[0] * force[2] - offset[2] * force[0]);
+    torque[2] = world[2] + (offset[1] * force[0] - offset[0] * force[1]);
+  }
+
+  // Adds every servo's wrench to the simulation's xfrc_applied from its state, keeping
+  // what was there for RemoveServos: xfrc_applied is saved with the state, and is the
+  // caller's, to be added to again at the next substep
+  void AddServos(const mjModel* m, mjData* d, int i) {
+    mjtNum* kept = ServoKept(i);
+    size_t k = 0;
+    for (const auto& s : servos_) {
+      std::memcpy(kept + k, d->xfrc_applied + 6 * s->body, 6 * sizeof(mjtNum));
+      k += 6;
+      mjtNum force[3], torque[3];
+      EvaluateServo(*s, m, d, i, force, torque);
+      mjtNum* row = d->xfrc_applied + 6 * s->body;
+      for (int c = 0; c < 3; ++c) {
+        row[c] += force[c];
+        row[3 + c] += torque[c];
+      }
+    }
+    // the counters mj_step raises where it resets the data, which clears xfrc_applied
+    kept[k] = d->warning[mjWARN_BADQPOS].number;
+    kept[k + 1] = d->warning[mjWARN_BADQVEL].number;
+    kept[k + 2] = d->warning[mjWARN_BADQACC].number;
+  }
+
+  // Puts back what AddServos found; in reverse, where two servos share a body. Not
+  // after mj_step reset the data: xfrc_applied is then the reset's, zeros, as it would
+  // be had the servo never been there
+  void RemoveServos(const mjModel* m, mjData* d, int i) {
+    const mjtNum* kept = ServoKept(i);
+    size_t k = 6 * servos_.size();
+    if (!(m->opt.disableflags & mjDSBL_AUTORESET) &&
+        (d->warning[mjWARN_BADQPOS].number != kept[k] ||
+         d->warning[mjWARN_BADQVEL].number != kept[k + 1] ||
+         d->warning[mjWARN_BADQACC].number != kept[k + 2])) {
+      return;
+    }
+    for (auto it = servos_.rbegin(); it != servos_.rend(); ++it) {
+      k -= 6;
+      std::memcpy(d->xfrc_applied + 6 * (*it)->body, kept + k, 6 * sizeof(mjtNum));
+    }
+  }
+
+  // step with servos and no callback: RunHistory's substeps, in one dispatch
+  void RunServos(std::optional<std::vector<int>> sel, int nstep, mjtNum* hist) {
+    ReentryGuard();
+    nb::gil_scoped_release release;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto selected = Selected(sel);
+    CheckSleep(selected);
+    Prepare(selected);
+    auto rows = SelectionRows(selected);
+    ApplyCtx ctx;
+    ctx.op = ApplyOp::ServoRun;
+    ctx.nstep = nstep;
+    ctx.hist = hist;
+    ctx.rows = rows.data();
+    ctx.forward = forward_;
+    ApplyLocked(selected, ctx, true);
+    FinishAndThrow(selected);
   }
 
   void RunApply(std::optional<std::vector<int>> sel, ApplyCtx& ctx) {
@@ -1386,9 +1630,14 @@ class Batch {
           ApplyCtx ctx;
           ctx.op = ApplyOp::Substep2;
           ApplyLocked(active, ctx, true);
-        } else {
+        } else if (servos_.empty()) {
           mjb_step(batch_, active.data(), static_cast<int>(active.size()), 1,
                    forward_ && k + 1 == nstep ? mjSTAGE_ACC : mjSTAGE_NONE);
+        } else {
+          ApplyCtx ctx;
+          ctx.op = ApplyOp::ServoStep;
+          ctx.forward = forward_ && k + 1 == nstep;
+          ApplyLocked(active, ctx, true);
         }
       }
       ++dispatched;
@@ -1601,5 +1850,9 @@ class Batch {
   std::vector<mjtNum> bounds_;    // CopyBounds: theirs, for the sims of the current pass
   std::vector<OutField> out_fields_;
   size_t out_bytes_ = 0;
+  std::vector<std::unique_ptr<Servo>> servos_;
+  std::vector<mjtNum> servo_kept_;  // per simulation: the entries AddServos writes over,
+                                    // then three warning counters
+  size_t servo_width_ = 0;          // one such row: 6 per servo, and those counters
   std::mutex mu_;
 };

@@ -17,6 +17,7 @@ if sys.platform == "win32":
   os.add_dll_directory(str(Path(mujoco.__file__).parent))
 
 from mjbatch._bindings import Batch as _Batch  # noqa: E402
+from mjbatch._bindings import FloatingRootServo as FloatingRootServo
 from mjbatch.groups import ModelAffineBatch as ModelAffineBatch
 from mjbatch.groups import TopologyGroup as TopologyGroup
 from mjbatch.model import ModelFieldSpec as ModelFieldSpec
@@ -197,6 +198,38 @@ class Batch(_Batch):
   def site(self, name: str, dtype: Any = None) -> Site:
     i = self.model.site(name).id
     return Site(self.bind("site_xpos", dtype)[:, i], self.bind("site_xmat", dtype)[:, i])
+
+  def floating_root_servo(
+    self,
+    joint: str | int | None = None,
+    *,
+    body: str | int | None = None,
+    qpos: Sequence[int] | None = None,
+    qvel: Sequence[int] | None = None,
+    max_force: float | None = None,
+    max_torque: float | None = None,
+  ) -> FloatingRootServo:
+    """Declare a pose servo on a floating root; see mjbatch._bindings.FloatingRootServo.
+
+    joint names a free joint, or its id: the servo reads its 7 qpos and 6 qvel entries
+    and acts on its body. A root made of other joints is given explicitly: body, the
+    body the wrench is added to, by name or id, and qpos and qvel, its 7 and 6 entries.
+    The target starts at each simulation's current root pose; the gains start at zero."""
+    if joint is not None:
+      if body is not None or qpos is not None or qvel is not None:
+        raise ValueError("give either joint or body, qpos and qvel, not both")
+      j = self.model.joint(joint).id
+      if int(self.model.jnt_type[j]) != mujoco.mjtJoint.mjJNT_FREE.value:
+        raise ValueError(f"joint {joint!r} is not a free joint")
+      body = int(self.model.jnt_bodyid[j])
+      qpos = range(int(self.model.jnt_qposadr[j]), int(self.model.jnt_qposadr[j]) + 7)
+      qvel = range(int(self.model.jnt_dofadr[j]), int(self.model.jnt_dofadr[j]) + 6)
+    elif body is None or qpos is None or qvel is None:
+      raise ValueError("a servo needs a joint, or body with qpos and qvel")
+    body_id = self.model.body(body).id if isinstance(body, str) else body
+    qpos = [int(index) for index in qpos]
+    qvel = [int(index) for index in qvel]
+    return super().add_floating_root_servo(body_id, qpos, qvel, max_force=max_force, max_torque=max_torque)
 
   def _nsel(self, ids: Any) -> int:
     if ids is None:
