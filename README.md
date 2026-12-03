@@ -7,7 +7,7 @@
 
 Features include:
 
-* MuJoCo 4.0.1's upstream `mjb_*` C++ thread-pool executor, with the GIL released;
+* MuJoCo 4.1.0's upstream `mjb_*` C++ thread-pool executor, with the GIL released;
 * Live array access to simulation state and controls across the batch, with `bind` for MjData fields;
 * Per-simulation model parameters, with `expand` for MjModel fields and `set_const` to recompute derived constants.
 * Same-layout compiler-coherent mesh variants, with `VariantPack.from_specs()` and `Batch.from_variant_pack()`.
