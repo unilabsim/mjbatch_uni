@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNC-1.0
+// Modified from mjbatch (https://github.com/kevinzakka/mjbatch), Copyright 2026, Kevin Zakka;
+// modifications Copyright (c) 2026 UniLab Team. See NOTICE.
 
 // Batch: N MuJoCo simulations on the upstream mjb_* executor, with fork-specific
 // dtype adapters, Python callbacks, floating-root servos, CPU pinning and query

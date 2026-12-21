@@ -1,0 +1,14 @@
+mjbatch-uni
+Copyright (c) 2026 UniLab Team
+
+This product is a fork of mjbatch (https://github.com/kevinzakka/mjbatch),
+Copyright 2026, Kevin Zakka, licensed under the Apache License, Version 2.0.
+
+Content that originates from mjbatch remains under the Apache License,
+Version 2.0, in whole or in part, and its copyright stays with its original
+owners. The example scripts and assets under examples/ are unmodified upstream
+files. Files marked "SPDX-License-Identifier: Apache-2.0" are unmodified
+upstream files; "Apache-2.0 AND LicenseRef-MITNC-1.0" marks upstream-origin
+files with modifications by the UniLab Team, whose own contributions are
+licensed under MITNC-1.0 (see LICENSE). A copy of the Apache License,
+Version 2.0 is provided in licenses/Apache-2.0.txt.

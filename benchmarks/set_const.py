@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 """Per-call cost of set_const(ids), the recompute of a reset that randomized model fields.
 

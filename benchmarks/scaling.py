@@ -1,4 +1,6 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNC-1.0
+# Modified from mjbatch (https://github.com/kevinzakka/mjbatch), Copyright 2026, Kevin Zakka;
+# modifications Copyright (c) 2026 UniLab Team. See NOTICE.
 
 """Physics throughput versus thread count for a model, one and ten substeps per call.
 

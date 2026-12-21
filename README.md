@@ -221,4 +221,12 @@ a window need a display; `--headless` runs the solver without one.
 
 ## License
 
-Apache-2.0.
+MITNC-1.0 (MIT + NO CLAUDE); see [LICENSE](LICENSE) for the parts of this
+repository authored by the UniLab Team.
+
+This repository is a fork of [mjbatch](https://github.com/kevinzakka/mjbatch),
+Copyright 2026, Kevin Zakka, licensed under the Apache License, Version 2.0. The
+example scripts and assets under `examples/` are unmodified upstream files and
+stay under Apache-2.0; files marked `Apache-2.0 AND LicenseRef-MITNC-1.0`
+contain upstream code alongside fork modifications. See [NOTICE](NOTICE) and
+[`licenses/Apache-2.0.txt`](licenses/Apache-2.0.txt).
