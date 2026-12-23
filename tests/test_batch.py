@@ -1859,7 +1859,7 @@ def test_set_const_matches_a_model_copy_with_springs_tendons_and_constraints():
 
 FLEX_XML = """
 <mujoco>
-  <option timestep="0.002"/>
+  <option timestep="0.002" integrator="discrete"/>
   <worldbody>
     <flexcomp name="sheet" type="grid" count="3 3 1" spacing=".1 .1 .1" dim="2" radius=".01" mass="1">
       <elasticity young="1e3" elastic2d="bend" thickness=".01"/>
@@ -1869,21 +1869,24 @@ FLEX_XML = """
 """
 
 
-def test_set_const_follows_an_expanded_timestep_in_the_flex_factor():
-  # The constant metric factor of a flex with bending depends on the timestep. 0.3.0 and
-  # 0.3.1 left it at the template's value, their second pass not having been given the options.
+def test_expanded_timestep_drives_flex_bending_per_sim():
+  # Since MuJoCo 4.2 flex stiffness lives in mjData.efm_* and is assembled per step from
+  # each simulation's timestep, rather than stored in mjModel by mj_setConst.
   model = mujoco.MjModel.from_xml_string(FLEX_XML)
-  assert model.nefm0dof > 0 and model.efm0_L.size
   batch = Batch(model, 4, num_threads=2)
   ids = np.array([0, 2])
   batch.expand("timestep")[ids] = 0.003
   batch.set_const(ids)
-  ref = copy.copy(model)
-  ref.opt.timestep = 0.003
-  mujoco.mj_setConst(ref, mujoco.MjData(ref))
-  assert not np.array_equal(ref.efm0_L, model.efm0_L)
-  np.testing.assert_array_equal(batch.expand("efm0_L")[ids], np.tile(ref.efm0_L, (2, 1)))
-  np.testing.assert_array_equal(batch.expand("efm0_L")[[1, 3]], np.tile(model.efm0_L, (2, 1)))
+  qpos = batch.bind("qpos")
+  for _ in range(4):
+    batch.step()
+  for i in range(4):
+    ref = copy.copy(model)
+    ref.opt.timestep = 0.003 if i in ids else 0.002
+    data = mujoco.MjData(ref)
+    for _ in range(4):
+      mujoco.mj_step(ref, data)
+    np.testing.assert_array_equal(qpos[i], data.qpos)
 
 
 MESH_BODY_XML = """
