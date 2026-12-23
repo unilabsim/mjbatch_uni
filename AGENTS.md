@@ -55,8 +55,12 @@ skipping the macOS run, unless the maintainer explicitly waives it for that PR.
 
 - Xcode Command Line Tools installed system-wide (`clang`/`clang++`, macOS SDK, `/usr/bin/git`), with
   `xcode-select` pointing at `/Library/Developer/CommandLineTools`.
-- `bin/uv` and `tools/` (venv with `cmake`, `ninja` from PyPI): user-local tools, no Homebrew, no Docker.
-  Python interpreters (`3.11`, `3.13`, `3.14t`) are installed and managed by `uv`.
+- `bin/uv` and `tools/` (venv with `cmake`, `ninja`, `nodejs-wheel-binaries` from PyPI): user-local
+  tools, no Homebrew, no Docker. `bin/node` symlinks `tools/`'s node binary so `uv run pyright` finds a
+  global `node` without running `nodeenv` (nodejs.org is unreachable from `m4`). Python interpreters
+  (`3.11`, `3.13`, `3.14t`) are installed under `~/.local/share/uv/python` and managed by `uv`; if
+  downloading a new interpreter via `uv python install` stalls, place its extracted `python/` directory
+  there manually.
 - `m4` reaches GitHub fine (~600 KB/s), but its IPv4 route to PyPI's Fastly CDN stalls. `run_ci.sh` sets
   `UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple/` (override via env if needed) and
   `UV_PYTHON_PREFERENCE=only-managed`.
